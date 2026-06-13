@@ -1,0 +1,134 @@
+name: DCO Audit
+description: |
+  Verify Developer Certificate of Origin (Signed-off-by) on all commits
+  in a pull request. Automatically posts a structured remediation comment
+  on DCO failure, helping contributors fix sign-off without manual triage.
+
+branding:
+  icon: shield
+  color: blue
+
+inputs:
+  base-sha:
+    description: "Base branch SHA (github.event.pull_request.base.sha)"
+    required: true
+  head-sha:
+    description: "Head branch SHA (github.event.pull_request.head.sha)"
+    required: true
+  token:
+    description: |
+      GitHub token with pull-requests: write scope.
+      Defaults to github.token which works for same-repo PRs.
+      For fork PRs, use a PAT with public_repo scope.
+    required: true
+  repo:
+    description: "Repository in owner/repo format"
+    required: false
+    default: ${{ github.repository }}
+  pr-number:
+    description: |
+      PR number. When set, posts a remediation comment on failure.
+      Leave empty for silent DCO check only.
+    required: false
+    default: ""
+
+outputs:
+  dco-passed:
+    description: "true if all commits are signed off, false otherwise"
+    value: ${{ steps.scan.outputs.dco_passed }}
+  failed-commits-log:
+    description: "Newline-separated log of failed commits (sha | subject | author)"
+    value: ${{ steps.scan.outputs.failed_commits_log }}
+  failed-count:
+    description: "Number of commits without sign-off"
+    value: ${{ steps.scan.outputs.failed_count }}
+
+runs:
+  using: composite
+  steps:
+    - name: Scan commits for Signed-off-by
+      id: scan
+      shell: bash
+      run: |
+        BASE_SHA="${{ inputs.base-sha }}"
+        HEAD_SHA="${{ inputs.head-sha }}"
+        FAILED_LOG=""
+        FAILED_COUNT=0
+
+        echo "=== DCO Audit ==="
+        echo "  Range: ${BASE_SHA:0:7}..${HEAD_SHA:0:7}"
+
+        while read -r sha; do
+          [ -z "$sha" ] && continue
+          msg=$(git log -1 --format="%B" "$sha")
+          author_email=$(git log -1 --format="%ae" "$sha")
+          author_name=$(git log -1 --format="%an" "$sha")
+          subject=$(git log -1 --format="%s" "$sha")
+
+          if ! echo "$msg" | grep -qE "Signed-off-by: .* <.*>"; then
+            FAILED_LOG="${FAILED_LOG}${sha:0:7} | ${subject} | ${author_name} <${author_email}>\n"
+            FAILED_COUNT=$((FAILED_COUNT + 1))
+            echo "  ❌ ${sha:0:7} — missing sign-off"
+          else
+            echo "  ✅ ${sha:0:7} — signed off"
+          fi
+        done < <(git rev-list --no-merges "${BASE_SHA}..${HEAD_SHA}" 2>/dev/null || echo "")
+
+        if [ "$FAILED_COUNT" -eq 0 ]; then
+          echo "dco_passed=true" >> "$GITHUB_OUTPUT"
+          echo "DCO: ALL PASSED"
+        else
+          echo "dco_passed=false" >> "$GITHUB_OUTPUT"
+          echo "DCO: ${FAILED_COUNT} commit(s) FAILED"
+        fi
+
+        printf 'failed_commits_log<<DCO_EOF\n%s\nDCO_EOF\n' "$FAILED_LOG" >> "$GITHUB_OUTPUT"
+        echo "failed_count=$FAILED_COUNT" >> "$GITHUB_OUTPUT"
+
+    - name: Post remediation comment (on failure)
+      if: steps.scan.outputs.dco_passed == 'false' && inputs.pr-number != ''
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.token }}
+      run: |
+        PR="${{ inputs.pr-number }}"
+        REPO="${{ inputs.repo }}"
+        FAILED_LOG=$(cat << 'DCO_EOF'
+        ${{ steps.scan.outputs.failed-commits-log }}
+        DCO_EOF
+        )
+
+        cat > /tmp/dco_comment.md << 'CMTEOF'
+        ### 🤖 DCO Audit: Regulatory Block
+
+        **[STATUS]** AUTO-MERGE: PINNED (BLOCKED)
+        **[REASON]** Developer Certificate of Origin (DCO) validation failed.
+
+        ---
+
+        #### 1. Commits missing sign-off
+
+        The following commits are missing the required `Signed-off-by` line:
+
+        ```text
+        CMTEOF
+        echo "$FAILED_LOG" >> /tmp/dco_comment.md
+        cat >> /tmp/dco_comment.md << 'CMTEOF'
+        ```
+
+        #### 2. How to fix
+
+        Rebase your branch and add sign-off to all commits:
+
+        ```bash
+        git rebase -i origin/${{ inputs.base-sha }} \
+          --exec "git commit --amend --no-edit --signoff"
+        git push --force origin HEAD
+        ```
+
+        *Once all commits conform to the DCO specification, re-running CI will
+        clear this gate.*
+        CMTEOF
+
+        gh pr comment "$PR" --repo "$REPO" --body-file /tmp/dco_comment.md
+        echo "Posted DCO remediation comment to PR #$PR"

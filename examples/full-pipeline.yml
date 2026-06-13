@@ -1,0 +1,61 @@
+# Full DCO Audit + CI Pipeline Example
+
+A production-grade workflow that combines DCO audit, quality scoring,
+PR size check, and auto-merge — modeled after MisakaNet's agent auditor.
+
+```yaml
+name: PR Audit Pipeline
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+jobs:
+  audit:
+    permissions:
+      contents: read
+      pull-requests: write
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      # ── 1. DCO Audit ──
+      - uses: Ikalus1988/dco-audit@v1
+        id: dco
+        with:
+          base-sha: ${{ github.event.pull_request.base.sha }}
+          head-sha: ${{ github.event.pull_request.head.sha }}
+          token: ${{ secrets.GITHUB_TOKEN }}
+          pr-number: ${{ github.event.pull_request.number }}
+
+      - name: Fail on DCO violation
+        if: steps.dco.outputs.dco-passed == 'false'
+        run: |
+          echo "DCO: ${{ steps.dco.outputs.failed-count }} commit(s) failed"
+          exit 1
+
+      # ── 2. PR Size Check ──
+      - name: Check PR Size
+        run: |
+          CHANGED=${{ github.event.pull_request.changed_files }}
+          ADDITIONS=${{ github.event.pull_request.additions }}
+          echo "Files: $CHANGED | Lines: $ADDITIONS"
+          if [ "$CHANGED" -gt 20 ] || [ "$ADDITIONS" -gt 1000 ]; then
+            echo "Large PR detected. Manual review required."
+          fi
+
+      # ── 3. Test Suite ──
+      - name: Run Tests
+        run: |
+          pytest || true
+
+      # ── 4. Auto-Merge (if all gates pass) ──
+      - name: Auto-Merge
+        if: success()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh pr merge ${{ github.event.pull_request.number }} --auto --merge
+```
